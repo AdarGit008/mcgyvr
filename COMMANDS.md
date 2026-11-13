@@ -187,6 +187,9 @@ the live fleet folder under $MCGYVR_HOME/fleets (default ~/.mcgyvr/fleets) that 
   - `--no-permanent-forward`
   - `--ring-links` — take a session's worker <-> worker ring peers (off until given).
   - `--no-ring-links`
+  - `--hub-head` — head sessions for rigs that dial in: the session tunnel ports accept UDP from any
+    source, and this rig lends its CPU cores and RAM, no card (off until given).
+  - `--no-hub-head`
 - `mcgyvr direct FILE|DIR ...` — vet and run contracts you wrote: files, or a directory of them.
   - `--repo PATH` — the repository to work against: a local git checkout, or a URL to clone
     (https/git/file) (default: .).

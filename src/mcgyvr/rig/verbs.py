@@ -1023,6 +1023,8 @@ def _share(args: argparse.Namespace) -> int:
             changes["port_forward_permanent"] = args.permanent_forward
         if args.ring_links is not None:
             changes["ring_links"] = args.ring_links
+        if args.hub_head is not None:
+            changes["hub_head"] = args.hub_head
     except ValueError:
         print("error: a number was asked for and something else given", file=sys.stderr)
         return int(Exit.USAGE)
@@ -1083,6 +1085,8 @@ def _share(args: argparse.Namespace) -> int:
             print(f"ring:    {wanted.ring_image} ({fault or 'the pinned ring build'})")
         if wanted.ring_links:
             print("ring:    links on (takes a session's worker <-> worker peers)")
+        if wanted.hub_head:
+            print(f"hub head: allowed: {sharing.HUB_HEAD_CONSENT}")
     cards = "all" if wanted.cards is None else ", ".join(map(str, wanted.cards))
     print(f"cards:   {cards} (each lent whole)")
     print(f"ram:     {wanted.container_mb()} MiB per container")
@@ -1330,6 +1334,19 @@ def add_parser(
     ring.add_argument(
         "--no-ring-links", dest="ring_links", action="store_const", const=False
     )
+    hub_head = share.add_mutually_exclusive_group()
+    hub_head.add_argument(
+        "--hub-head",
+        dest="hub_head",
+        action="store_const",
+        const=True,
+        help="head sessions for rigs that dial in: the session tunnel ports "
+        "accept UDP from any source, and this rig lends its CPU cores and RAM, "
+        "no card (off until given)",
+    )
+    hub_head.add_argument(
+        "--no-hub-head", dest="hub_head", action="store_const", const=False
+    )
     share.set_defaults(
         func=_share,
         on=None,
@@ -1337,4 +1354,5 @@ def add_parser(
         port_forward=None,
         permanent_forward=None,
         ring_links=None,
+        hub_head=None,
     )

@@ -82,7 +82,14 @@ RETIRED = {
 
 #: The owner's consents a settings file may carry, each true or false and
 #: written only when given (:meth:`Sharing` names what each allows).
-_CONSENTS = ("port_forward", "port_forward_permanent", "ring_links")
+_CONSENTS = ("port_forward", "port_forward_permanent", "ring_links", "hub_head")
+
+
+#: What the ``hub_head`` consent allows, as the owner is told it.
+HUB_HEAD_CONSENT = (
+    "this rig heads sessions for rigs that dial in to it; the session tunnel "
+    "ports accept UDP from any source; it lends its CPU cores and RAM, no card"
+)
 
 
 class SharingError(Exception):
@@ -123,6 +130,12 @@ class Sharing:
     a router's forward is refused. `ring_links` lets this rig take a session's
     worker <-> worker tunnel peers (it names ``ring_peers``): the pinned build
     never dials one, so it stays off unless the owner turns it on in the file.
+    `hub_head` is the owner's consent, on this rig, to head sessions for rigs
+    that dial in (:data:`HUB_HEAD_CONSENT` says what it allows): it lends its
+    CPU cores and RAM, no card, and the session tunnel ports take UDP from any
+    source. Off until given; with it on, the rig names ``hub_head`` only while
+    it offers a build that can run the role
+    (:func:`mcgyvr.rig.session.takes_hub_head`).
     `ring_image` is the image the owner names for the ring build
     (:data:`mcgyvr.serving.llamacpp.RING`): the rig offers that build, beside
     the one `image` runs, only when the reference pins the ring pin's own
@@ -151,6 +164,7 @@ class Sharing:
     port_forward: bool = False
     port_forward_permanent: bool = False
     ring_links: bool = False
+    hub_head: bool = False
     ring_image: str | None = None
     notes: tuple[str, ...] = field(default=(), compare=False)
 
