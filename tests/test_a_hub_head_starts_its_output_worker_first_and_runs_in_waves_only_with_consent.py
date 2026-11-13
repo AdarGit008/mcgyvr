@@ -856,6 +856,21 @@ def test_an_rpc_device_at_the_tunnels_own_address_is_refused(pool: fakes.Pool) -
     assert "outside the session's tunnel" in answer["body"]["message"]
 
 
+def test_the_tunnels_own_address_is_refused_even_by_a_plan_that_held_it(
+    pool: fakes.Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `tunnel.plan` refuses a peer allowed this rig's own address, so no plan
+    # holds it; should one, the head still never dials itself
+    from mcgyvr.rig import tunnel
+
+    _up(pool)
+    monkeypatch.setattr(tunnel.TunnelPlan, "peer_of", lambda self, host: self.peers[0])
+    devices = [{"kind": "rpc", "host": fakes.SELF, "port": 50052}]
+    answer = _start(pool, devices=devices, tensor_split=[1])
+    assert answer is not None and answer["type"] == "error", answer
+    assert "outside the session's tunnel" in answer["body"]["message"]
+
+
 def test_a_stop_while_the_output_worker_starts_ends_the_session_at_once(
     pool: fakes.Pool,
 ) -> None:
