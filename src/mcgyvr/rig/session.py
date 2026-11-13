@@ -578,9 +578,6 @@ class _Session:
     api_port: int | None
     endpoints: tuple[sessionwire.Endpoint, ...]
     host: SessionHost  # what runs the session's parts: containers, or the helper
-    # The addresses the tunnel port is published on, when not the endpoints'
-    # own hosts: a hub head's (:func:`published_hosts`).
-    publish: tuple[str, ...] | None = None
     state: str = "preparing"
     error_code: str | None = None
     log_excerpt: str = ""
@@ -1234,11 +1231,6 @@ class Sessions:
                     for h in hosts
                 ),
                 host=self._native if native and self._native else self._docker_host,
-                publish=(
-                    published_hosts(hosts, self.machine.interfaces())
-                    if asked.role == "head" and takes_hub_head(share, rig_builds(share))
-                    else None
-                ),
                 pending=[envelope.id],
             )
             self._sessions.pop(asked.session_id, None)
@@ -2289,11 +2281,7 @@ class Sessions:
             session_id=session.id,
             image=image,
             listen_port=session.listen_port,
-            publish=(
-                session.publish
-                if session.publish is not None
-                else tuple(e.host for e in session.endpoints)
-            ),
+            publish=tuple(e.host for e in session.endpoints),
             api_port=session.api_port,
             lease_s=self.timing.lease_s,
         )
@@ -3194,25 +3182,6 @@ def endpoint_hosts(
     """
     hosts = share.endpoints or tuple(str(h) for h in tunnel.lan_hosts(interfaces()))
     return hosts[: protocol.MAX_ENDPOINTS]
-
-
-def published_hosts(
-    hosts: Sequence[str],
-    interfaces: Sequence[tuple[str, ipaddress.IPv4Interface]],
-) -> tuple[str, ...]:
-    """The addresses a hub head's tunnel port is published on: the hosts it
-    is reached on (:func:`endpoint_hosts`) that this machine has, and, for a
-    host it has not (a public address a 1:1 NAT maps onto a private one), its
-    LAN addresses in their place, since docker can bind only an address the
-    machine owns. The hub is still told the hosts as named. With none of
-    them to bind, the hosts as named, as for any session."""
-    own = {str(interface.ip) for _, interface in interfaces}
-    kept = [host for host in hosts if host in own]
-    if len(kept) < len(hosts):
-        kept += [
-            str(lan) for lan in tunnel.lan_hosts(interfaces) if str(lan) not in kept
-        ]
-    return tuple(kept) if kept else tuple(hosts)
 
 
 def endpoint_kind(host: str) -> str:
