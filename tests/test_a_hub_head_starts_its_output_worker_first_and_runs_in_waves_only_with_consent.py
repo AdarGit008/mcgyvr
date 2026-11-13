@@ -527,6 +527,20 @@ def test_a_hub_head_needs_two_cores_lent(
         made.sessions.close()
 
 
+def test_a_hub_head_whose_lend_leaves_the_output_no_core_is_refused(
+    pool: fakes.Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the lending floor is two cores, so a lend of one is never lent at all
+    # (above); should the floor fall, one core still heads no hub head
+    assert hubwire.LEND_FLOOR_CORES == 2
+    monkeypatch.setattr(sharing.Sharing, "head_limits", lambda self, report: (8192, 1))
+    _up(pool)
+    answer = _start(pool)
+    assert answer is not None and answer["type"] == "error", answer
+    assert answer["body"]["code"] == SessionCode.NOT_CAPABLE
+    assert "at least 2 cores" in answer["body"]["message"]
+
+
 @pytest.mark.parametrize(
     "changes", [{"waves": 4}, {"ubatch": 32}, {"slots": 17}, {"slots": 64}]
 )
