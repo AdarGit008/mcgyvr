@@ -578,6 +578,10 @@ class _Session:
     api_port: int | None
     endpoints: tuple[sessionwire.Endpoint, ...]
     host: SessionHost  # what runs the session's parts: containers, or the helper
+    # The settings the session was prepared under, which its frames are read
+    # by (:meth:`Sessions._features_of`); never replaced, as ``sharing`` is
+    # by a start. None reads by ``sharing``.
+    prepared_by: sharing_module.Sharing | None = None
     state: str = "preparing"
     error_code: str | None = None
     log_excerpt: str = ""
@@ -1222,6 +1226,7 @@ class Sessions:
                 role=asked.role,
                 traversal=asked.traversal,
                 sharing=share,
+                prepared_by=share,
                 listen_port=listen_port,
                 api_port=api_port,
                 endpoints=tuple(
@@ -1639,7 +1644,11 @@ class Sessions:
         named = envelope.body.get("session_id")
         with self._lock:
             held = self._live_named(named) if isinstance(named, str) else None
-            share = held.sharing if held is not None else self.machine.sharing()
+            share = (
+                (held.prepared_by or held.sharing)
+                if held is not None
+                else self.machine.sharing()
+            )
         return named_features(share, rig_builds(share))
 
     def _takes_ring_peers(self) -> bool:
