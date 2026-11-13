@@ -1932,10 +1932,14 @@ class Sessions:
         names them. It is refused unless the owner still gives the consent,
         the session runs in containers on a build that can run the role
         (:func:`hub_head_build`), the start runs star only and names rpc
-        devices alone, and the rig lends memory and at least
-        ``HUB_HEAD_CORES + 1`` cores: the head keeps ``HUB_HEAD_CORES``, its
-        output worker computes on the rest, and the memory lent is split
-        between the two, so the pair stays within the lend."""
+        devices alone with every layer on them, and the rig lends memory and
+        at least ``HUB_HEAD_CORES + 1`` cores: the head keeps
+        ``HUB_HEAD_CORES``, its output worker computes on the rest, and the
+        memory lent is split between the two. Each hub head is sized from the
+        whole lend and holds it until its teardown (:meth:`_lend_held`), so a
+        second one is refused ``busy`` while the first lives. The head runs
+        with ``GGML_RPC_STAR_ONLY`` whatever its build's ring says: star only is
+        the rule here, and the fork reads the variable on any of its builds."""
         assert session.hello is not None
         if not share.hub_head:
             return sessionwire.refusal(
@@ -2006,6 +2010,17 @@ class Sessions:
                 f"devices: a hub head needs memory and at least {HUB_HEAD_CORES + 1} "
                 "cores lent",
             )
+        held_mb, held_cores = self._lend_held(session)
+        if held_mb + memory_mb > memory_mb or held_cores + cpus > cpus:
+            # Each hub head is sized from the whole lend, so a second one does
+            # not fit beside the first until it ends; cards held by another
+            # session are refused the same way.
+            return sessionwire.refusal(
+                re,
+                SessionCode.BUSY,
+                "devices: the memory and cores this rig lends are held by another "
+                "hub-head session",
+            )
         output_mb = memory_mb // 2
         rpc = tuple((str(d.host), d.port) for d in remote)
         loopback = f"{pooled.LOOPBACK}:{pooled.OUTPUT_PORT}"
@@ -2046,6 +2061,17 @@ class Sessions:
             output_dev=output_dev,
             waves=asked.waves,
         )
+
+    def _lend_held(self, but: _Session) -> tuple[int, int]:
+        """The memory (MiB) and cores the hub heads that have not torn down
+        hold, bar the one named: each holds what its head and its output
+        worker were sized at, until its teardown releases it."""
+        memory_mb = cores = 0
+        for found in self._holding(but):
+            if found.output is not None and found.head is not None:
+                memory_mb += found.head.memory_mb + found.output.memory_mb
+                cores += (found.head.cpus or 0) + found.output.threads
+        return memory_mb, cores
 
     def _hub_lost(self) -> None:
         with self._lock:

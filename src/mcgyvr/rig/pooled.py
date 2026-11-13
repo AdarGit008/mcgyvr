@@ -524,8 +524,11 @@ class WorkerSpec:
 
 #: The variable that keeps a ring build's head star only: every copy between
 #: two workers goes through the head, none worker to worker (the fork's
-#: ``GGML_RPC_STAR_ONLY``, read in ``ggml/src/ggml-rpc/ggml-rpc.cpp``). Set
-#: when ``head_start.ring`` is false on a ring build, never on another build.
+#: ``GGML_RPC_STAR_ONLY``, read in ``ggml/src/ggml-rpc/ggml-rpc.cpp``, which
+#: also turns the head's copies async). Set when ``head_start.ring`` is false
+#: on a ring build, and on every hub head (star only by rule, on a build that
+#: can head for the hub: the fork reads it on any of its builds); never on
+#: another head.
 STAR_ONLY_ENV = "GGML_RPC_STAR_ONLY"
 #: The variable that runs a head's slots in that many waves, each its own
 #: decode in flight (the fork's ``LLAMA_WAVE_DISPATCH``, read in
