@@ -1112,26 +1112,32 @@ entries name development tooling, flags and records outside this repository.
   containers on a build whose pin says it can (`llamacpp.Pin.hub_head`: its
   llama-server takes `--output-dev` and runs its slots in waves; the upstream
   pin cannot, and the ring pin ships empty), the hello names the feature
-  `hub_head` (`session.takes_hub_head`) and the session's `head_start` and
-  `tunnel_up` are read with the hub-head fields. A `head_start` with
-  `output_local` then starts an output worker first (`pooled.output_argv`:
-  an rpc server on the CPU, no card, on the loopback of the session's tunnel
-  namespace, ended with the session) and waits for it to listen, then the
-  head with every layer on the session's rpc devices and the output worker
-  as the last one (`RPC<n>`, share 0, `--output-dev`), star only, at the
-  start's slots (up to 64) and micro-batch, with `LLAMA_WAVE_DISPATCH` when it
-  names waves. The head keeps one lent core and the output worker computes on
-  the rest; the lent memory is split between them. A head asked for waves
-  whose log does not say it turned them on (the count asked), or whose waves
-  do not overlap, fails its start; an output worker that ends fails the start
-  or, once ready, the session, as a head that ends does. Refused: the consent
-  taken back (`not_capable`), a build that cannot (`not_capable`), fewer than
-  two cores or no memory lent (`not_capable`), a start that is not star only,
-  names a card, or sends waves, a micro-batch or more than 16 slots without
-  `output_local` (`bad_message`). Such a head's tunnel port is published on
-  the addresses the machine has, its LAN addresses in place of a public one a
-  1:1 NAT maps onto it (`session.published_hosts`); the hub is told the one
-  named. With the consent off every rig names, reads and starts what it did.
+  `hub_head` (`session.takes_hub_head`), and the `head_start` and `tunnel_up`
+  of a session prepared while it was named are read with the hub-head fields
+  (by the settings the session was prepared under, so a consent given later
+  does not change how a session's frames, or their retries, are read). A
+  `head_start` with `output_local` then starts an output worker first
+  (`pooled.output_argv`: an rpc server on the CPU, no card, on the loopback of
+  the session's tunnel namespace, ended with the session) and waits for it to
+  listen, then the head with every layer and the output on rpc devices (an
+  `n_gpu_layers` that would leave one on the head is refused) and the output
+  worker as the last one (`RPC<n>`, share 0, `--output-dev`), star only
+  (`GGML_RPC_STAR_ONLY`), at the start's slots (up to 64) and micro-batch,
+  with `LLAMA_WAVE_DISPATCH` when it names waves. Each hub-head session is
+  sized from the whole lend: its head keeps one lent core and its output
+  worker computes on the rest, and the lent memory is split between the two;
+  it holds that lend until it ends, so a rig runs one hub-head session at a
+  time and a second start meanwhile is refused `busy`. A head asked for waves
+  whose log does not say it turned them on (the count asked, in the last 5,000
+  lines it printed), or whose waves do not overlap, fails its start; an output
+  worker that ends fails the start or, once ready, the session, as a head that
+  ends does. Refused: the consent taken back (`not_capable`), a build that
+  cannot (`not_capable`), fewer than two cores or no memory lent
+  (`not_capable`), a start that is not star only, names a card or keeps a
+  layer on the head, or sends waves, a micro-batch or more than 16 slots
+  without `output_local` (`bad_message`). Every session's tunnel port is
+  published as before. With the consent off every rig names, reads and starts
+  what it did.
 
 - **The release can be rehearsed, on GitHub and locally, and publishes nothing
   when it is.** `.github/workflows/release.yml` takes a `workflow_dispatch`

@@ -25,7 +25,6 @@ port is published on addresses this machine has, in place of a public one a
 from __future__ import annotations
 
 import dataclasses
-import ipaddress
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -157,6 +156,18 @@ def test_share_turns_the_consent_on_and_says_what_it_allows(
     monkeypatch.setenv("MCGYVR_DATA", str(tmp_path / "data"))
     assert cli.main(["rig", "share", "--hub-head"]) == 0
     assert sharing.load().hub_head is True
+    said = capsys.readouterr().out
+    # the ring pin ships empty: the consent is kept, and the role is not offered
+    assert "hub head: allowed" not in said
+    assert f"hub head: consent given ({sharing.HUB_HEAD_CONSENT})" in said
+    assert "no build this rig offers can run the role yet" in said
+    # a rig that offers the head role on a build that can: allowed
+    monkeypatch.setattr(llamacpp, "RING", _pin())
+    models = tmp_path / "models"
+    models.mkdir()
+    asked = ["rig", "share", "--on", "--image", "engine:rpc", "--ring-image", MIRROR]
+    asked += ["--roles", "head", "--models", str(models)]
+    assert cli.main(asked) == 0
     assert f"hub head: allowed: {sharing.HUB_HEAD_CONSENT}" in capsys.readouterr().out
     assert cli.main(["rig", "share", "--no-hub-head"]) == 0
     assert sharing.load().hub_head is False
@@ -209,7 +220,7 @@ def _hub_start(**changes: Any) -> dict[str, Any]:
         "ctx": 1024,
         "devices": [{"kind": "rpc", "host": h, "port": 50052} for h in WORKERS],
         "tensor_split": [9, 5, 3],
-        "n_gpu_layers": 99,
+        "n_gpu_layers": 999,
         "slots": 32,
         "runtime_id": llamacpp.RING_ID,
         "ring": False,
@@ -343,7 +354,7 @@ def _head_argv(
         "--alias",
         fakes.MODEL,
         "-ngl",
-        "99",
+        "999",
         "-sm",
         "layer",
         "-np",
@@ -611,6 +622,8 @@ def test_an_output_worker_that_never_listens_fails_the_start(pool: fakes.Pool) -
             "do not overlap",
         ),
         ("wave dispatch enabled with four disjoint-slot waves\n", "did not turn on"),
+        ("wave dispatch enabled with 4 slots in all\n", "did not turn on"),
+        (WAVES_LINE.format(4) + WAVES_LINE.format(2), "runs 2 waves, not the 4"),
     ],
 )
 def test_a_head_asked_for_waves_it_did_not_turn_on_fails_its_start(
@@ -765,43 +778,309 @@ def test_a_head_spec_left_at_its_defaults_starts_as_it_always_did() -> None:
     assert "LLAMA_WAVE_DISPATCH=4" in with_hub
 
 
-# --- where the tunnel port is published ------------------------------------------
+# --- where the tunnel port is published: as today, whatever the consent ------------
 
 
-def _interfaces() -> tuple[tuple[str, ipaddress.IPv4Interface], ...]:
-    return (
-        ("eth0", ipaddress.IPv4Interface("10.0.0.5/24")),
-        ("docker0", ipaddress.IPv4Interface("172.17.0.1/16")),
-        ("lo", ipaddress.IPv4Interface("127.0.0.1/8")),
-    )
+NAT = "203.0.113.77"  # a public address no interface of the fake machine has
 
 
-def test_a_public_address_a_nat_maps_here_is_published_on_the_lan_address() -> None:
-    # 203.0.113.7 is the 1:1 NAT's public address: on no interface here
-    assert session.published_hosts(("203.0.113.7",), _interfaces()) == ("10.0.0.5",)
-    # an address the machine has is published as named, and kept first
-    assert session.published_hosts(("10.0.0.5",), _interfaces()) == ("10.0.0.5",)
-    assert session.published_hosts(("10.0.0.5", "203.0.113.7"), _interfaces()) == (
-        "10.0.0.5",
-    )
-    # nothing to bind at all: the hosts as named, as any session publishes them
-    lonely = (("lo", ipaddress.IPv4Interface("127.0.0.1/8")),)
-    assert session.published_hosts(("203.0.113.7",), lonely) == ("203.0.113.7",)
-
-
+@pytest.mark.parametrize("role", ["head", "worker"])
 @pytest.mark.parametrize("consent", [True, False])
-def test_a_hub_heads_tunnel_binds_an_address_it_owns_and_tells_the_one_named(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, consent: bool
+def test_a_named_address_the_machine_does_not_own_is_published_as_today(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, consent: bool, role: str
 ) -> None:
-    made = _make(
-        tmp_path, monkeypatch, _pin(), hub_head=consent, endpoints=("203.0.113.7",)
+    monkeypatch.setattr(llamacpp, "RING", _pin())
+    made = fakes.make_pool(
+        tmp_path, ring_image=MIRROR, hub_head=consent, endpoints=(NAT,)
     )
     try:
-        prepared = fakes.prepared(made, role="head")
-        assert [e["host"] for e in prepared["body"]["endpoints"]] == ["203.0.113.7"]
+        share = made.sessions.machine.sharing()
+        named = session.named_features(share, session.rig_builds(share))
+        assert (hubwire.FEATURE_HUB_HEAD in named) is consent
+        prepared = fakes.prepared(made, role=role)
+        assert [e["host"] for e in prepared["body"]["endpoints"]] == [NAT]
         argv = made.docker.containers[_name("tunnel")].argv
         published = [argv[i + 1] for i, w in enumerate(argv) if w == "--publish"]
-        bound = fakes.LAN_ADDRESS if consent else "203.0.113.7"
-        assert published[0] == f"{bound}:51820:51820/udp"
+        assert published[0] == f"{NAT}:51820:51820/udp"
     finally:
         made.sessions.close()
+
+
+# --- review round: guards held, the lend held, frames read as prepared ----------
+
+
+def test_a_hub_head_with_no_memory_lent_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _make(tmp_path, monkeypatch, _pin(), ram_mb=0)
+    try:
+        _up(made)
+        answer = _start(made)
+        assert answer is not None and answer["type"] == "error", answer
+        assert answer["body"]["code"] == SessionCode.NOT_CAPABLE
+        assert "needs memory and at least 2 cores" in answer["body"]["message"]
+    finally:
+        made.sessions.close()
+
+
+@pytest.mark.parametrize(("slots", "acked"), [(16, True), (17, False)])
+def test_sixteen_slots_without_the_hub_head_fields_are_acked_on_a_consenting_rig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots: int, acked: bool
+) -> None:
+    monkeypatch.setattr(llamacpp, "RING", _pin())
+    made = fakes.make_pool(tmp_path, ring_image=MIRROR, hub_head=True)
+    try:
+        fakes.prepared(made, role="head")
+        made.up("t1", **fakes.tunnel_up_body())
+        answer = made.ask(
+            "head_start",
+            "h1",
+            session_id="s1",
+            model={"name": fakes.MODEL},
+            ctx=1024,
+            devices=[{"kind": "rpc", "host": fakes.PEER, "port": 50052}],
+            tensor_split=[1],
+            slots=slots,
+        )
+        assert answer is not None
+        assert (answer["type"] == "ack") is acked, answer
+    finally:
+        made.sessions.close()
+
+
+def test_an_rpc_device_at_the_tunnels_own_address_is_refused(pool: fakes.Pool) -> None:
+    _up(pool)
+    devices = [{"kind": "rpc", "host": fakes.SELF, "port": 50052}]
+    answer = _start(pool, devices=devices, tensor_split=[1])
+    assert answer is not None and answer["type"] == "error", answer
+    assert "outside the session's tunnel" in answer["body"]["message"]
+
+
+def test_a_stop_while_the_output_worker_starts_ends_the_session_at_once(
+    pool: fakes.Pool,
+) -> None:
+    pool.sessions.timing = dataclasses.replace(pool.sessions.timing, start_s=60.0)
+    pool.docker.listening = False
+    _up(pool)
+    assert _start(pool) is not None
+    deadline = time.monotonic() + 5.0
+    while _name("output") not in pool.docker.containers:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+    asked = time.monotonic()
+    assert pool.ask("session_stop", "x1", session_id="s1") is not None
+    pool.wait_for("session_status", "stopped")
+    assert time.monotonic() - asked < 5.0  # not the 60 s the start may take
+    assert _name("head") not in pool.docker.runs()
+    pool.settle()
+    assert pool.docker.of_session("s1") == []
+
+
+@pytest.mark.parametrize(("before", "ready"), [(0, True), (6000, False)])
+def test_the_wave_line_is_read_from_the_heads_last_lines_only(
+    pool: fakes.Pool, before: int, ready: bool
+) -> None:
+    # the wave line, then `before` more lines: past the tail it is not seen
+    filler = "".join(f"0.01.000.000 I srv  line {i}\n" for i in range(before))
+    pool.docker.logs_of = {"head": WAVES_LINE.format(4) + filler}
+    assert session.HUB_HEAD_LOG_LINES == 5000
+    _up(pool)
+    assert _start(pool) is not None
+    if ready:
+        pool.wait_for("session_status", "ready")
+    else:
+        failed = _failed(pool)
+        assert "did not turn on the 4 waves" in failed["log_excerpt"]
+
+
+@pytest.mark.parametrize("ngl", [0, 6])
+def test_a_hub_head_that_would_keep_a_layer_on_its_own_cores_is_refused(
+    pool: fakes.Pool, ngl: int
+) -> None:
+    _up(pool)
+    answer = _start(pool, n_gpu_layers=ngl)
+    assert answer is not None and answer["type"] == "error", answer
+    assert answer["body"]["code"] == protocol.ErrorCode.BAD_MESSAGE
+    assert "keeps no layer on its own cores (999 or more)" in answer["body"]["message"]
+
+
+@pytest.mark.parametrize(("ngl", "acked"), [(36, False), (37, True)])
+def test_a_hub_head_of_a_known_model_puts_every_layer_and_the_output_on_rpc(
+    pool: fakes.Pool, tmp_path: Path, ngl: int, acked: bool
+) -> None:
+    held = fakes.inventory(tmp_path)
+    known = dataclasses.replace(held.models[0], n_layers=36)
+    pool.sessions.machine = dataclasses.replace(
+        pool.sessions.machine,
+        inventory=lambda: dataclasses.replace(held, models=(known,)),
+    )
+    _up(pool)
+    answer = _start(pool, n_gpu_layers=ngl)
+    assert answer is not None and (answer["type"] == "ack") is acked, answer
+
+
+def test_a_hub_head_runs_star_only_on_a_build_whose_wire_names_no_ring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _make(tmp_path, monkeypatch, _pin(ring=False))
+    try:
+        _up(made)
+        assert _start(made) is not None
+        made.wait_for("session_status", "ready")
+        argv = made.docker.containers[_name("head")].argv
+        assert f"{pooled.STAR_ONLY_ENV}=1" in argv
+    finally:
+        made.sessions.close()
+
+
+def test_a_prepare_with_the_consent_off_asks_for_no_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _make(tmp_path, monkeypatch, _pin(), hub_head=False)
+    asked: list[Any] = []
+    builds = session.rig_builds
+
+    def counted(share: Any) -> Any:
+        asked.append(share)
+        return builds(share)
+
+    monkeypatch.setattr(session, "rig_builds", counted)
+    try:
+        fakes.prepared(made, role="head")
+        assert asked == []
+    finally:
+        made.sessions.close()
+
+
+def _carded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, consent: bool) -> Any:
+    monkeypatch.setattr(llamacpp, "RING", _pin())
+    made = fakes.make_pool(tmp_path, ring_image=MIRROR, hub_head=consent)
+    made.docker.logs_of = {"head": WAVES_LINE.format(4)}
+    return made
+
+
+def _turn(made: fakes.Pool, tmp_path: Path, consent: bool) -> None:
+    machine = made.sessions.machine
+    made.sessions.machine = dataclasses.replace(
+        machine,
+        sharing=lambda: fakes.sharing(tmp_path, ring_image=MIRROR, hub_head=consent),
+    )
+
+
+def test_a_consent_given_after_the_prepare_reads_the_session_as_prepared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made = _carded(tmp_path, monkeypatch, consent=False)
+    try:
+        fakes.prepared(made, role="head")
+        made.up("t1", **fakes.tunnel_up_body())
+        _turn(made, tmp_path, consent=True)
+        body = _hub_start(
+            devices=[{"kind": "rpc", "host": fakes.PEER, "port": 50052}],
+            tensor_split=[1],
+            slots=8,
+        )
+        # read without the hub-head fields, as the session was prepared: a head
+        first = made.ask("head_start", "h1", **body)
+        assert first is not None and first["type"] == "ack", first
+        # the hub's retry of the same start gets the same answer
+        again = made.ask("head_start", "h2", **body)
+        assert again is not None and again["type"] == "ack", again
+        made.wait_for("session_status", "ready")
+        assert made.docker.runs() == [_name("tunnel"), _name("head")]
+    finally:
+        made.sessions.close()
+
+
+def test_a_consent_taken_back_after_the_prepare_refuses_every_retry(
+    pool: fakes.Pool, tmp_path: Path
+) -> None:
+    _up(pool)
+    pool.sessions.machine = dataclasses.replace(
+        pool.sessions.machine, sharing=lambda: _share(tmp_path, hub_head=False)
+    )
+    for message_id in ("h1", "h2"):
+        answer = pool.ask("head_start", message_id, **_hub_start())
+        assert answer is not None and answer["type"] == "error", answer
+        assert answer["body"]["code"] == SessionCode.NOT_CAPABLE
+    assert pool.docker.runs() == [_name("tunnel")]
+
+
+def _second(pool: fakes.Pool, sid: str) -> dict[str, Any] | None:
+    """Prepare, bring up and start another hub-head session on the same rig."""
+    assert pool.ask("session_prepare", f"p-{sid}", session_id=sid, role="head") is None
+    deadline = time.monotonic() + 5.0
+    while True:
+        said = [
+            f
+            for f in pool.box.of_type("session_prepared")
+            if f["body"]["session_id"] == sid
+        ]
+        if said:
+            break
+        assert time.monotonic() < deadline, pool.sessions.state_of(sid)
+        time.sleep(0.005)
+    prepared = said[-1]
+    port = prepared["body"]["listen_port"]
+    body = fakes.tunnel_up_body(session_id=sid, listen_port=port, peers=_peers())
+    assert pool.ask("tunnel_up", f"t-{sid}", **body) is None
+    while pool.sessions.state_of(sid)[0] != "tunnel_up":
+        assert time.monotonic() < deadline, pool.sessions.state_of(sid)
+        time.sleep(0.005)
+    return pool.ask("head_start", f"h-{sid}", **_hub_start(session_id=sid))
+
+
+def _end_first(pool: fakes.Pool, how: str) -> None:
+    if how == "stop":
+        assert pool.ask("session_stop", "x1", session_id="s1") is not None
+        pool.wait_for("session_status", "stopped")
+    else:
+        pool.docker.containers[_name(how)].state = "exited"
+        pool.wait_for("session_status", "failed")
+    pool.settle()
+
+
+@pytest.mark.parametrize("how", ["stop", "head", "output"])
+def test_a_second_hub_head_waits_for_the_lend_the_first_holds(
+    pool: fakes.Pool, how: str
+) -> None:
+    _up(pool)
+    assert _start(pool) is not None
+    pool.wait_for("session_status", "ready")
+    second = _second(pool, "s2")
+    assert second is not None and second["type"] == "error", second
+    assert second["body"]["code"] == SessionCode.BUSY
+    assert "held by another hub-head session" in second["body"]["message"]
+    _end_first(pool, how)
+    third = _second(pool, "s3")
+    assert third is not None and third["type"] == "ack", third
+
+
+def test_a_hub_head_whose_start_failed_half_way_gives_its_lend_back(
+    pool: fakes.Pool,
+) -> None:
+    pool.docker.exits_on_start = {"output"}
+    _up(pool)
+    assert _start(pool) is not None
+    _failed(pool)
+    pool.settle()
+    pool.docker.exits_on_start = set()
+    again = _second(pool, "s2")
+    assert again is not None and again["type"] == "ack", again
+
+
+def test_a_native_rig_names_no_hub_head_whatever_build_it_offers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcgyvr import hostos
+    from mcgyvr.rig import wgpin
+
+    monkeypatch.setattr(hostos, "os_name", lambda: hostos.WINDOWS)
+    monkeypatch.setattr(wgpin, "pinned_here", lambda: True)
+    native = _share(tmp_path, launcher="native", roles=("head",))
+    assert native.native_here() and "head" in native.offered_roles()
+    # even a build that could run the role in a container
+    could = session.RigBuild(wire=session._wire(_pin()), pin=_pin(), image=MIRROR)
+    assert session.hub_head_build(could)
+    assert not session.takes_hub_head(native, (could,))
+    assert session.takes_hub_head(_share(tmp_path), (could,))

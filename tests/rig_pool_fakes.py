@@ -252,10 +252,12 @@ class FakeDocker:
             if not self.tunnel_ready:
                 return "starting\n"
             return f"public-key {KEY}\naddress {BRIDGE}\ngateway {GATEWAY}\nready\n"
-        for part, said in self.logs_of.items():
-            if name.endswith(f"-{part}"):
-                return said
-        return self.logs_said
+        said = next(
+            (text for part, text in self.logs_of.items() if name.endswith(f"-{part}")),
+            self.logs_said,
+        )
+        # as `docker logs --tail`: the last `tail` lines alone
+        return "".join(said.splitlines(keepends=True)[-tail:]) if tail > 0 else said
 
     def state(self, name: str) -> str | None:
         with self.lock:
