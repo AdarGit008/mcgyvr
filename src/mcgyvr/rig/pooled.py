@@ -527,6 +527,39 @@ class WorkerSpec:
 #: ``GGML_RPC_STAR_ONLY``, read in ``ggml/src/ggml-rpc/ggml-rpc.cpp``). Set
 #: when ``head_start.ring`` is false on a ring build, never on another build.
 STAR_ONLY_ENV = "GGML_RPC_STAR_ONLY"
+#: The variable that runs a head's slots in that many waves, each its own
+#: decode in flight (the fork's ``LLAMA_WAVE_DISPATCH``, read in
+#: ``tools/server/server-context.cpp``). Set only for a hub head whose start
+#: names its waves (:attr:`HeadSpec.waves`), never on another head.
+WAVE_DISPATCH_ENV = "LLAMA_WAVE_DISPATCH"
+#: The port a hub head's output worker listens on, on the loopback of the
+#: session's tunnel namespace (:func:`output_argv`); nothing else there
+#: listens on it, and it is reached from that namespace alone.
+OUTPUT_PORT = 50052
+#: The output worker's device: the host's own cores (the rpc server's ``-d``).
+OUTPUT_DEVICE = "CPU"
+#: The loopback address the output worker binds and the head dials.
+LOOPBACK = "127.0.0.1"
+
+
+#: The part name of a hub head's output worker container.
+OUTPUT_PART = "output"
+
+
+@dataclass(frozen=True, kw_only=True)
+class OutputSpec:
+    """What a hub head's output worker needs: the session, the image and its
+    rpc server binary, the cores it computes the output layer on (its
+    ``--threads`` and its container's ``--cpus``) and its memory limit in MiB.
+    It listens on :data:`LOOPBACK` at :data:`OUTPUT_PORT` in the session's
+    tunnel namespace, on the host's CPU (:data:`OUTPUT_DEVICE`), with no card.
+    """
+
+    session_id: str
+    image: str
+    binary: str
+    threads: int
+    memory_mb: int
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -566,6 +599,13 @@ class HeadSpec:
     build: str | None = None
     ring: bool = False
     star_only: bool = False
+    #: A hub head's parts (each left at its default for every other head):
+    #: its micro-batch (``-ub``), the device the output layer is put on
+    #: (``--output-dev``, the output worker's ``RPC<n>``) and the waves its
+    #: slots are decoded in (:data:`WAVE_DISPATCH_ENV`).
+    ubatch: int = HEAD_UBATCH
+    output_dev: str | None = None
+    waves: int | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -768,6 +808,8 @@ def head_argv(spec: HeadSpec, owner: Owner) -> list[str]:
     argv += _engine_lockdown(owner, spec.memory_mb, HEAD_PIDS)
     if spec.star_only:
         argv += ["--env", f"{STAR_ONLY_ENV}=1"]
+    if spec.waves is not None:
+        argv += ["--env", f"{WAVE_DISPATCH_ENV}={spec.waves}"]
     if spec.cpus is not None:
         argv += ["--cpus", str(spec.cpus)]
     argv += [
@@ -824,7 +866,7 @@ def head_server_args(
         "-ctv",
         KV_CACHE_TYPE,
         "-ub",
-        str(HEAD_UBATCH),
+        str(spec.ubatch),
         "--host",
         spec.bind,
         "--port",
@@ -838,7 +880,48 @@ def head_server_args(
     # A cpu head runs on `-dev none` with one device and no split to state.
     if spec.tensor_split:
         args += ["-ts", ",".join(str(share) for share in spec.tensor_split)]
+    if spec.output_dev is not None:
+        args += ["--output-dev", spec.output_dev]
     return args
+
+
+def output_argv(spec: OutputSpec, owner: Owner) -> list[str]:
+    """The `docker run` argv for a hub head's output worker.
+
+    It joins the session's tunnel network namespace and gets no card, is
+    locked down like a worker, is held to ``spec.threads`` cores, and runs the
+    rpc server under GUARD_SCRIPT on the namespace's loopback
+    (:data:`LOOPBACK`, :data:`OUTPUT_PORT`), on the host's CPU with that many
+    threads and no cache. The head reaches it over the loopback, which the
+    tunnel's table lets through, and no peer reaches it at all.
+    """
+    return [
+        "run",
+        "--detach",
+        "--name",
+        container_name(spec.session_id, OUTPUT_PART),
+        *_labels(spec.session_id, OUTPUT_PART, owner),
+        "--network",
+        f"container:{container_name(spec.session_id, 'tunnel')}",
+        *_engine_lockdown(owner, spec.memory_mb, WORKER_PIDS),
+        "--cpus",
+        str(spec.threads),
+        "--entrypoint",
+        "/bin/sh",
+        spec.image,
+        "-c",
+        GUARD_SCRIPT,
+        "mcgyvr-guard",
+        spec.binary,
+        "-H",
+        LOOPBACK,
+        "-p",
+        str(OUTPUT_PORT),
+        "-d",
+        OUTPUT_DEVICE,
+        "-t",
+        str(spec.threads),
+    ]
 
 
 def read_tunnel_hello(logs: str) -> TunnelHello | None:

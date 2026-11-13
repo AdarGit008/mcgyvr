@@ -314,6 +314,10 @@ class Pin:
     ``head_binary`` and the rpc worker at ``worker_binary``: without all three,
     no container rig offers it. The upstream pin names none of the two: a
     container rig runs it from its owner's image and binaries, as always.
+    ``hub_head`` says its llama-server takes ``--output-dev`` and runs its
+    slots in waves (``LLAMA_WAVE_DISPATCH``), which a hub head needs
+    (:func:`mcgyvr.rig.session.takes_hub_head`): set only for a release known
+    to have both; the upstream pin has neither.
     """
 
     id: str
@@ -326,6 +330,7 @@ class Pin:
     image: str | None = None
     head_binary: str | None = None
     worker_binary: str | None = None
+    hub_head: bool = False
 
     @property
     def runtime(self) -> str:
