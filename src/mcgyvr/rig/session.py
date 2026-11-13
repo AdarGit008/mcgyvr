@@ -1772,6 +1772,7 @@ class Sessions:
                 build=build,
                 folder=held.folder,
                 model=relative,
+                info=next((m for m in held.models if m.name == asked.model), None),
             )
         if (
             asked.waves is not None
@@ -1920,6 +1921,7 @@ class Sessions:
         build: RigBuild | None,
         folder: Path,
         model: str,
+        info: protocol.ModelInfo | None,
     ) -> pooled.HeadSpec | str:
         """Plan a hub head: every layer on the session's rpc devices, the
         output layer on an output worker on this rig's loopback, no card.
@@ -1971,6 +1973,17 @@ class Sessions:
                 protocol.ErrorCode.BAD_MESSAGE,
                 f"{hubwire.HEAD_OUTPUT_LOCAL_FIELD}: a head whose output is on its "
                 "loopback holds no card and names rpc devices alone",
+            )
+        # every layer on the remote devices, the output too: n_layers + 1, or
+        # the wire's default for a model whose layer count is not known
+        layers = None if info is None else info.n_layers
+        needed = hubwire.DEFAULT_GPU_LAYERS if layers is None else layers + 1
+        if asked.n_gpu_layers < needed:
+            return sessionwire.refusal(
+                re,
+                protocol.ErrorCode.BAD_MESSAGE,
+                f"n_gpu_layers: a head whose output is on its loopback keeps no "
+                f"layer on its own cores ({needed} or more)",
             )
         for device in remote:
             if (
