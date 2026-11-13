@@ -1086,7 +1086,16 @@ def _share(args: argparse.Namespace) -> int:
         if wanted.ring_links:
             print("ring:    links on (takes a session's worker <-> worker peers)")
         if wanted.hub_head:
-            print(f"hub head: allowed: {sharing.HUB_HEAD_CONSENT}")
+            from mcgyvr.rig.session import rig_builds, takes_hub_head
+
+            if takes_hub_head(wanted, rig_builds(wanted)):
+                print(f"hub head: allowed: {sharing.HUB_HEAD_CONSENT}")
+            else:
+                print(
+                    f"hub head: consent given ({sharing.HUB_HEAD_CONSENT}); no "
+                    "build this rig offers can run the role yet, so it is not "
+                    "offered"
+                )
     cards = "all" if wanted.cards is None else ", ".join(map(str, wanted.cards))
     print(f"cards:   {cards} (each lent whole)")
     print(f"ram:     {wanted.container_mb()} MiB per container")
