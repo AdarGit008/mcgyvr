@@ -1103,6 +1103,36 @@ entries name development tooling, flags and records outside this repository.
   live session) reachable from the internet. Without the feature every
   tunnel is read, planned, written and walked as before.
 
+- **A rig whose owner gave the `hub_head` consent heads sessions with no card,
+  its output layer on its own CPU; off until given.** New consent `hub_head`
+  in the lending settings (`mcgyvr rig share --hub-head`; its text,
+  `sharing.HUB_HEAD_CONSENT`: the rig heads sessions for rigs that dial in,
+  the session tunnel ports accept UDP from any source, it lends its CPU cores
+  and RAM, no card). With it, and only on a rig that offers the head role in
+  containers on a build whose pin says it can (`llamacpp.Pin.hub_head`: its
+  llama-server takes `--output-dev` and runs its slots in waves; the upstream
+  pin cannot, and the ring pin ships empty), the hello names the feature
+  `hub_head` (`session.takes_hub_head`) and the session's `head_start` and
+  `tunnel_up` are read with the hub-head fields. A `head_start` with
+  `output_local` then starts an output worker first (`pooled.output_argv`:
+  an rpc server on the CPU, no card, on the loopback of the session's tunnel
+  namespace, ended with the session) and waits for it to listen, then the
+  head with every layer on the session's rpc devices and the output worker
+  as the last one (`RPC<n>`, share 0, `--output-dev`), star only, at the
+  start's slots (up to 64) and micro-batch, with `LLAMA_WAVE_DISPATCH` when it
+  names waves. The head keeps one lent core and the output worker computes on
+  the rest; the lent memory is split between them. A head asked for waves
+  whose log does not say it turned them on (the count asked), or whose waves
+  do not overlap, fails its start; an output worker that ends fails the start
+  or, once ready, the session, as a head that ends does. Refused: the consent
+  taken back (`not_capable`), a build that cannot (`not_capable`), fewer than
+  two cores or no memory lent (`not_capable`), a start that is not star only,
+  names a card, or sends waves, a micro-batch or more than 16 slots without
+  `output_local` (`bad_message`). Such a head's tunnel port is published on
+  the addresses the machine has, its LAN addresses in place of a public one a
+  1:1 NAT maps onto it (`session.published_hosts`); the hub is told the one
+  named. With the consent off every rig names, reads and starts what it did.
+
 - **The release can be rehearsed, on GitHub and locally, and publishes nothing
   when it is.** `.github/workflows/release.yml` takes a `workflow_dispatch`
   input `dry_run`, true by default: `gh workflow run release.yml --ref

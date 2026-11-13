@@ -58,6 +58,9 @@ class FakeDocker:
     listening: bool = True
     exits_on_start: set[str] = field(default_factory=set)
     logs_said: str = "engine said: load failed\n"
+    #: What a container whose part is named here says instead (a head that
+    #: printed its wave line, say), by part.
+    logs_of: dict[str, str] = field(default_factory=dict)
     fail_script: str | None = None
     peer_silent: bool = False
     transfer_said: str | None = None
@@ -249,6 +252,9 @@ class FakeDocker:
             if not self.tunnel_ready:
                 return "starting\n"
             return f"public-key {KEY}\naddress {BRIDGE}\ngateway {GATEWAY}\nready\n"
+        for part, said in self.logs_of.items():
+            if name.endswith(f"-{part}"):
+                return said
         return self.logs_said
 
     def state(self, name: str) -> str | None:

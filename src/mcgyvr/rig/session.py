@@ -128,6 +128,28 @@ FEATURES = (
 #: when it offers a ring build (:func:`rig_builds`), and kept out of FEATURES,
 #: so a rig without one names what it always named.
 RUNTIME_SELECT_FEATURE = hubwire.FEATURE_RUNTIME_SELECT
+#: The feature that says this rig heads sessions with no card for rigs that
+#: dial in (:data:`mcgyvr.hubwire.FEATURE_HUB_HEAD`): named only when the
+#: owner gave the consent (``Sharing.hub_head``) on a rig that offers a build
+#: able to run it (:func:`takes_hub_head`), and kept out of FEATURES, so a rig
+#: without both names what it always named. The frames of a session prepared
+#: while it was named are read with the hub-head fields.
+HUB_HEAD_FEATURE = hubwire.FEATURE_HUB_HEAD
+#: The cores a hub head keeps for itself (sampling, the input rows, the
+#: graph); its output worker computes on the rest of the cores lent, so a
+#: hub head needs at least one more than this.
+HUB_HEAD_CORES = 1
+#: How many tail lines of a hub head's log are read for its wave line: every
+#: line it printed before it answered ``/health``, at the fork's default
+#: verbosity, with room to spare.
+HUB_HEAD_LOG_LINES = 5000
+#: The line a fork head prints at its default verbosity once its slots run in
+#: waves (``tools/server/server-context.cpp``): this, the count it took, and
+#: ``disjoint-slot waves``.
+WAVES_ON = "wave dispatch enabled with "
+#: The warning a fork head prints when its waves cannot overlap: a local
+#: device waits for an rpc device's activations inside each decode.
+WAVES_SERIAL = "wave dispatch: a local device takes its input from an RPC device"
 #: The llama.cpp RPC protocol of the pinned build, as the wire names it: what
 #: a rig running that build declares in its hello.
 PINNED_RPC_PROTO = hubwire.RpcProto(
@@ -280,6 +302,8 @@ class SessionHost(Protocol):
     def open_ring(self, name: str, own: str, pairs: Sequence[str]) -> None: ...
 
     def start_head(self, spec: pooled.HeadSpec) -> None: ...
+
+    def start_output(self, spec: pooled.OutputSpec) -> None: ...
 
     def renew_lease(self, name: str) -> bool: ...
 
@@ -447,6 +471,9 @@ class DockerHost:
     def start_head(self, spec: pooled.HeadSpec) -> None:
         self.docker.start(pooled.head_argv(spec, self._owner))
 
+    def start_output(self, spec: pooled.OutputSpec) -> None:
+        self.docker.start(pooled.output_argv(spec, self._owner))
+
     def renew_lease(self, name: str) -> bool:
         return self.docker.renew_lease(name)
 
@@ -551,6 +578,9 @@ class _Session:
     api_port: int | None
     endpoints: tuple[sessionwire.Endpoint, ...]
     host: SessionHost  # what runs the session's parts: containers, or the helper
+    # The addresses the tunnel port is published on, when not the endpoints'
+    # own hosts: a hub head's (:func:`published_hosts`).
+    publish: tuple[str, ...] | None = None
     state: str = "preparing"
     error_code: str | None = None
     log_excerpt: str = ""
@@ -566,6 +596,9 @@ class _Session:
     head_asked: sessionwire.HeadStart | None = None
     head: pooled.HeadSpec | None = None
     head_file: Path | None = None
+    # A hub head's output worker (:meth:`Sessions._plan_hub_head`), started
+    # before its head; None for every other head.
+    output: pooled.OutputSpec | None = None
     rpc: tuple[tuple[str, int], ...] = ()
     containers: list[str] = field(default_factory=list)
     ops: queue.Queue[str] = field(default_factory=queue.Queue)
@@ -1201,6 +1234,11 @@ class Sessions:
                     for h in hosts
                 ),
                 host=self._native if native and self._native else self._docker_host,
+                publish=(
+                    published_hosts(hosts, self.machine.interfaces())
+                    if asked.role == "head" and takes_hub_head(share, rig_builds(share))
+                    else None
+                ),
                 pending=[envelope.id],
             )
             self._sessions.pop(asked.session_id, None)
@@ -1373,8 +1411,16 @@ class Sessions:
         made first; the model must be one this rig holds, and every local card must be
         one it lends and no other session holds. The work is queued on the session's
         thread and acked here; a repeat of the same ask is acked again.
+
+        The hub-head fields are read only when this rig named
+        :data:`HUB_HEAD_FEATURE` for the session (:meth:`_features_of`); a
+        start that sets ``output_local`` is planned as a hub head
+        (:meth:`_plan_hub_head`), and waves, a micro-batch or more than
+        :data:`mcgyvr.hubwire.MAX_SLOTS` slots come with it alone.
         """
-        asked = sessionwire.read_head_start(envelope)
+        asked = sessionwire.read_head_start(
+            envelope, features=self._features_of(envelope)
+        )
         with self._lock:
             session = self._live_named(asked.session_id)
             if session is None:
@@ -1716,6 +1762,30 @@ class Sessions:
             return sessionwire.refusal(
                 re, SessionCode.MODEL_MISSING, "model: not a model this rig holds"
             )
+        if asked.output_local:
+            return self._plan_hub_head(
+                session,
+                asked,
+                re,
+                share=share,
+                build=build,
+                folder=held.folder,
+                model=relative,
+            )
+        if (
+            asked.waves is not None
+            or asked.ubatch is not None
+            or asked.slots > hubwire.MAX_SLOTS
+        ):
+            # Read only by a rig that names the hub-head feature: they come
+            # with the head that puts its output on its loopback, never alone.
+            return sessionwire.refusal(
+                re,
+                protocol.ErrorCode.BAD_MESSAGE,
+                f"{hubwire.HEAD_OUTPUT_LOCAL_FIELD}: waves, a micro-batch and more "
+                f"than {hubwire.MAX_SLOTS} slots are for a head whose output is "
+                "on its loopback",
+            )
         if any(isinstance(d, sessionwire.CpuDevice) for d in asked.devices):
             # A whole model on the host's cores and memory, no card: the lend
             # caps the container (`head_limits`), -ngl 0 keeps every layer on the
@@ -1837,6 +1907,130 @@ class Sessions:
             build=build.wire.id if build is not None else None,
             ring=ring,
             star_only=ring and asked.ring is False,
+        )
+
+    def _plan_hub_head(
+        self,
+        session: _Session,
+        asked: sessionwire.HeadStart,
+        re: str,
+        *,
+        share: sharing_module.Sharing,
+        build: RigBuild | None,
+        folder: Path,
+        model: str,
+    ) -> pooled.HeadSpec | str:
+        """Plan a hub head: every layer on the session's rpc devices, the
+        output layer on an output worker on this rig's loopback, no card.
+
+        The output worker is the last rpc device (``RPC<n>``, after the n the
+        hub names), with a share of 0 and ``--output-dev`` on it; the head runs
+        star only, at the start's micro-batch and slots, in its waves when it
+        names them. It is refused unless the owner still gives the consent,
+        the session runs in containers on a build that can run the role
+        (:func:`hub_head_build`), the start runs star only and names rpc
+        devices alone, and the rig lends memory and at least
+        ``HUB_HEAD_CORES + 1`` cores: the head keeps ``HUB_HEAD_CORES``, its
+        output worker computes on the rest, and the memory lent is split
+        between the two, so the pair stays within the lend."""
+        assert session.hello is not None
+        if not share.hub_head:
+            return sessionwire.refusal(
+                re,
+                SessionCode.NOT_CAPABLE,
+                "hub_head: the owner gives no consent to head sessions for rigs "
+                "that dial in",
+            )
+        if session.host is not self._docker_host:
+            return sessionwire.refusal(
+                re,
+                SessionCode.NOT_CAPABLE,
+                f"{hubwire.HEAD_OUTPUT_LOCAL_FIELD}: a native head runs no output "
+                "worker",
+            )
+        if build is None or not hub_head_build(build):
+            named = f"build {build.wire.id}" if build is not None else "this build"
+            return sessionwire.refusal(
+                re,
+                SessionCode.NOT_CAPABLE,
+                f"{hubwire.HEAD_OUTPUT_LOCAL_FIELD}: {named} cannot put the output "
+                "layer on the loopback and run its slots in waves",
+            )
+        if asked.ring is not False:
+            return sessionwire.refusal(
+                re,
+                protocol.ErrorCode.BAD_MESSAGE,
+                f"{hubwire.HEAD_RING_FIELD}: a head whose output is on its loopback "
+                "runs star only (ring false)",
+            )
+        remote = [d for d in asked.devices if isinstance(d, sessionwire.RpcDevice)]
+        if len(remote) != len(asked.devices):
+            return sessionwire.refusal(
+                re,
+                protocol.ErrorCode.BAD_MESSAGE,
+                f"{hubwire.HEAD_OUTPUT_LOCAL_FIELD}: a head whose output is on its "
+                "loopback holds no card and names rpc devices alone",
+            )
+        for device in remote:
+            if (
+                session.plan is None
+                or session.plan.peer_of(device.host) is None
+                or device.host == session.plan.address.ip
+            ):
+                return sessionwire.refusal(
+                    re,
+                    protocol.ErrorCode.BAD_MESSAGE,
+                    "devices: an rpc device outside the session's tunnel",
+                )
+        report = self.machine.report()
+        lent = {resource.kind: resource for resource in share.lent(report)}
+        memory_mb, cpus = share.head_limits(report)
+        if hubwire.RESOURCE_RAM not in lent or cpus is None or cpus <= HUB_HEAD_CORES:
+            return sessionwire.refusal(
+                re,
+                SessionCode.NOT_CAPABLE,
+                f"devices: a hub head needs memory and at least {HUB_HEAD_CORES + 1} "
+                "cores lent",
+            )
+        output_mb = memory_mb // 2
+        rpc = tuple((str(d.host), d.port) for d in remote)
+        loopback = f"{pooled.LOOPBACK}:{pooled.OUTPUT_PORT}"
+        output_dev = f"RPC{len(rpc)}"
+        assert build.image is not None
+        session.rpc = rpc
+        session.head_file = folder / model
+        session.build = build
+        session.output = pooled.OutputSpec(
+            session_id=session.id,
+            image=build.image,
+            binary=build.worker_binary or share.worker_binary,
+            threads=cpus - HUB_HEAD_CORES,
+            memory_mb=output_mb,
+        )
+        return pooled.HeadSpec(
+            session_id=session.id,
+            image=build.image,
+            binary=build.head_binary or share.head_binary,
+            gpus=(),
+            models_dir=folder,
+            model=model,
+            name=asked.model,
+            ctx=asked.ctx,
+            slots=asked.slots,
+            n_gpu_layers=asked.n_gpu_layers,
+            devices=(*(f"RPC{i}" for i in range(len(rpc))), output_dev),
+            tensor_split=(*asked.tensor_split, 0),
+            rpc=(*(f"{host}:{port}" for host, port in rpc), loopback),
+            bind=session.host.head_bind(session.hello),
+            memory_mb=memory_mb - output_mb,
+            cpus=HUB_HEAD_CORES,
+            api_key=session.host.head_key(),
+            build=build.wire.id,
+            ring=build.wire.ring,
+            star_only=True,
+            ubatch=asked.ubatch if asked.ubatch is not None else pooled.HEAD_UBATCH,
+            output_dev=output_dev,
+            waves=asked.waves,
         )
 
     def _hub_lost(self) -> None:
@@ -2076,6 +2270,7 @@ class Sessions:
                     "the head ended while it was warmed",
                     session.host.logs(name, LOG_LINES),
                 )
+            self._output_runs(session, "while the head was warmed")
             if done.is_set() or self._clock() > deadline:
                 return
             self._watch(session)
@@ -2094,7 +2289,11 @@ class Sessions:
             session_id=session.id,
             image=image,
             listen_port=session.listen_port,
-            publish=tuple(e.host for e in session.endpoints),
+            publish=(
+                session.publish
+                if session.publish is not None
+                else tuple(e.host for e in session.endpoints)
+            ),
             api_port=session.api_port,
             lease_s=self.timing.lease_s,
         )
@@ -2783,6 +2982,10 @@ class Sessions:
         session.host.open_head(
             session.tunnel_name, str(own), session.hello.gateway, pairs
         )
+        if session.output is not None and not self._start_output(
+            session, session.output
+        ):
+            return
         name = pooled.container_name(session.id, "head")
         session.host.remove([name])
         session.containers.append(name)
@@ -2800,6 +3003,7 @@ class Sessions:
                         "the head ended while loading",
                         session.host.logs(name, LOG_LINES),
                     )
+                self._output_runs(session, "while the head loaded")
                 self._watch(session)
                 key = session.head.api_key if session.head else None
                 if self.machine.head_health(session.api_port, key) == "ok":
@@ -2816,11 +3020,91 @@ class Sessions:
                     return
         finally:
             self._loaded(session, started, how)
+        if session.head.waves is not None:
+            self._waves_on(session, name, session.head.waves)
         self._warm(session, name)
         if session.stopping.is_set():
             return
         self._move(session, "ready")
         self._say(self._status(session, None))
+
+    def _start_output(self, session: _Session, spec: pooled.OutputSpec) -> bool:
+        """Start a hub head's output worker and wait for it to listen on the
+        tunnel namespace's loopback; False when the session was asked to
+        stop meanwhile. It is one of the session's containers from here on,
+        so it is watched and torn down with the session as each one is."""
+        name = pooled.container_name(session.id, pooled.OUTPUT_PART)
+        session.host.remove([name])
+        session.containers.append(name)
+        session.host.start_output(spec)
+        deadline = self._clock() + self.timing.start_s
+        while True:
+            if session.host.state(name) != "running":
+                raise _FailureError(
+                    SessionCode.START_FAILED,
+                    "the output worker ended while starting",
+                    session.host.logs(name, LOG_LINES),
+                )
+            if session.host.listening(
+                session.tunnel_name, pooled.LOOPBACK, pooled.OUTPUT_PORT
+            ):
+                return True
+            if self._clock() > deadline:
+                raise _FailureError(
+                    SessionCode.START_FAILED,
+                    "the output worker did not listen in time",
+                    session.host.logs(name, LOG_LINES),
+                )
+            if self._pause(session):
+                return False
+
+    def _output_runs(self, session: _Session, when: str) -> None:
+        """Fail the start when a hub head's output worker ended ``when``."""
+        if session.output is None:
+            return
+        name = pooled.container_name(session.id, pooled.OUTPUT_PART)
+        if session.host.state(name) != "running":
+            raise _FailureError(
+                SessionCode.START_FAILED,
+                f"the output worker ended {when}",
+                session.host.logs(name, LOG_LINES),
+            )
+
+    def _waves_on(self, session: _Session, name: str, waves: int) -> None:
+        """Fail the start unless the head runs its slots in the ``waves`` it
+        was asked for, with waves that overlap.
+
+        A fork head prints :data:`WAVES_ON` with the count it took while it
+        loads, before it answers ``/health``; it turns waves off without
+        failing when its build or its slots do not allow them, and then prints
+        no such line. A count other than the one asked, no line, or the
+        :data:`WAVES_SERIAL` warning fails the start, so a session asked for
+        waves never runs without them."""
+        said = session.host.logs(name, HUB_HEAD_LOG_LINES)
+        took = [
+            int(words[0])
+            for line in said.splitlines()
+            if WAVES_ON in line
+            and (words := line.split(WAVES_ON, 1)[1].split())
+            and words[0].isdigit()
+            and words[1:3] == ["disjoint-slot", "waves"]
+        ]
+        if not took:
+            why = f"the head did not turn on the {waves} waves it was asked for"
+        elif took[-1] != waves:
+            why = f"the head runs {took[-1]} waves, not the {waves} it was asked for"
+        elif WAVES_SERIAL in said:
+            why = (
+                "the head's waves do not overlap: a local device takes its "
+                "input from an rpc device"
+            )
+        else:
+            return
+        raise _FailureError(
+            SessionCode.START_FAILED,
+            f"waves: {why}",
+            session.host.logs(name, LOG_LINES),
+        )
 
     def _teardown(self, session: _Session) -> None:
         # The containers are removed newest first, so a head goes before its tunnel.
@@ -2910,6 +3194,25 @@ def endpoint_hosts(
     """
     hosts = share.endpoints or tuple(str(h) for h in tunnel.lan_hosts(interfaces()))
     return hosts[: protocol.MAX_ENDPOINTS]
+
+
+def published_hosts(
+    hosts: Sequence[str],
+    interfaces: Sequence[tuple[str, ipaddress.IPv4Interface]],
+) -> tuple[str, ...]:
+    """The addresses a hub head's tunnel port is published on: the hosts it
+    is reached on (:func:`endpoint_hosts`) that this machine has, and, for a
+    host it has not (a public address a 1:1 NAT maps onto a private one), its
+    LAN addresses in their place, since docker can bind only an address the
+    machine owns. The hub is still told the hosts as named. With none of
+    them to bind, the hosts as named, as for any session."""
+    own = {str(interface.ip) for _, interface in interfaces}
+    kept = [host for host in hosts if host in own]
+    if len(kept) < len(hosts):
+        kept += [
+            str(lan) for lan in tunnel.lan_hosts(interfaces) if str(lan) not in kept
+        ]
+    return tuple(kept) if kept else tuple(hosts)
 
 
 def endpoint_kind(host: str) -> str:
@@ -3081,8 +3384,10 @@ def named_features(
     builds it offers (:func:`rig_builds`): :data:`NATIVE_FEATURES` on a native
     rig, else :data:`FEATURES`, either without ``port_map`` unless the owner
     allowed the port forward; then ``ring_peers`` when the owner turned the
-    ring links on on a rig that is not native, and ``runtime_select`` when it
-    offers builds. The frames it reads by its features read these."""
+    ring links on on a rig that is not native, ``runtime_select`` when it
+    offers builds, and ``hub_head`` when the owner gave that consent on a rig
+    that can head for the hub (:func:`takes_hub_head`). The frames it reads by
+    its features read these."""
     native = share.native_here()
     return (
         tuple(
@@ -3092,6 +3397,28 @@ def named_features(
         )
         + ((RING_PEERS_FEATURE,) if share.ring_links and not native else ())
         + ((RUNTIME_SELECT_FEATURE,) if builds else ())
+        + ((HUB_HEAD_FEATURE,) if takes_hub_head(share, builds) else ())
+    )
+
+
+def hub_head_build(build: RigBuild) -> bool:
+    """Whether a build can run a hub head: a pinned build whose llama-server
+    takes ``--output-dev`` and runs its slots in waves
+    (:attr:`mcgyvr.serving.llamacpp.Pin.hub_head`), in a container (its
+    output worker is one, in the session's tunnel namespace)."""
+    return build.pin is not None and build.pin.hub_head and build.image is not None
+
+
+def takes_hub_head(share: sharing_module.Sharing, builds: Sequence[RigBuild]) -> bool:
+    """Whether this rig names :data:`HUB_HEAD_FEATURE`: its owner gave the
+    ``hub_head`` consent, it offers the head role in containers, and one of
+    the builds it offers (:func:`rig_builds`) can run a hub head
+    (:func:`hub_head_build`)."""
+    return (
+        share.hub_head
+        and not share.native_here()
+        and "head" in share.offered_roles()
+        and any(hub_head_build(build) for build in builds)
     )
 
 
