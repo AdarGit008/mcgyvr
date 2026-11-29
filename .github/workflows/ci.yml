@@ -57,7 +57,39 @@ jobs:
         # before `make check`.
         run: |
           for v in $(env | grep -E '^(RUN_|DOCKER_)' | cut -d= -f1); do unset "$v"; done
-          make check
+          set -o pipefail
+          make check 2>&1 | tee /tmp/check.log
+      # DIAGNOSTIC, this branch only, never to merge: a CI log cannot be read through the API, so a
+      # failed job posts the end of its own log as a comment on its pull request.
+      - name: diagnostic, post the end of a failed log to the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          cat > /tmp/diag.py <<'PY'
+          import glob, json, os, re, urllib.request
+          have = os.path.exists("/tmp/check.log")
+          log = open("/tmp/check.log", errors="replace").read() if have else "(no check.log: the job failed before the gate)"
+          pat = r"^(FAILED|ERROR)\b|^E  |\*\*\*(Failed|Timeout|Exception)|\((Failed|Timeout)\)|tests failed|^not ok|make: \*\*\*"
+          marks = [l for l in log.splitlines() if re.search(pat, l)][:120]
+          def rd(f):
+              try: return open(f, "rb").read().replace(b"\0", b" ").decode(errors="replace").strip()
+              except OSError as e: return f"({e.__class__.__name__})"
+          zombies = sum(1 for f in glob.glob("/proc/[0-9]*/stat") if ") Z " in rd(f))
+          facts = [f"pid 1: {rd('/proc/1/cmdline')}", f"zombies now: {zombies}", f"cpus: {os.cpu_count()}",
+                   f"cpu.max: {rd('/sys/fs/cgroup/cpu.max')}", f"memory.max: {rd('/sys/fs/cgroup/memory.max')}",
+                   f"uid: {os.getuid()}"]
+          body = ("diagnostic: the gate failed in this run. Job container:\n```\n" + "\n".join(facts)
+                  + "\n```\nMarked lines:\n```\n" + "\n".join(marks)[:14000]
+                  + "\n```\nEnd of the log:\n```\n" + log[-30000:] + "\n```")
+          req = urllib.request.Request(
+              f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/issues/{os.environ['PR']}/comments",
+              data=json.dumps({"body": body}).encode(), method="POST",
+              headers={"Authorization": "token " + os.environ["TOKEN"], "Content-Type": "application/json"})
+          print(urllib.request.urlopen(req, timeout=30).status)
+          PY
+          if command -v python3 >/dev/null; then python3 /tmp/diag.py; else uv run --no-project python /tmp/diag.py; fi
   # The package supports every Python from its `requires-python` floor up, and
   # a module can import on the floor and not on a newer one. This job runs the
   # test file that imports every module of the package, and compiles every
