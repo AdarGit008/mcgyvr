@@ -12,6 +12,7 @@ import ctypes
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +128,19 @@ def test_posix_counts_a_pid_it_may_not_signal_as_alive(
 
     monkeypatch.setattr(os, "kill", refused)
     assert hostos.pid_alive(4242)
+
+
+@linux
+def test_linux_counts_an_exited_child_not_yet_reaped_gone() -> None:
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    stat = Path(f"/proc/{child.pid}/stat")
+    deadline = time.monotonic() + 30
+    while stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] != "Z":
+        assert time.monotonic() < deadline, "the child never exited"
+        time.sleep(0.05)
+    assert not hostos.pid_alive(child.pid)
+    child.wait(timeout=30)
+    assert not hostos.pid_alive(child.pid)
 
 
 class _Winapi:

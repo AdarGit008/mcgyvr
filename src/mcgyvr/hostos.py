@@ -390,11 +390,29 @@ def stop_signals() -> tuple[signal.Signals, ...]:
     return signal.SIGTERM, signal.SIGHUP
 
 
+def _linux_stat_fields(pid: int) -> list[str] | None:
+    """The fields of ``/proc/<pid>/stat`` after the command, or None unread.
+
+    Field 3 (the state) is index 0 and field 22 (the start time) index 19.
+    The command is cut at its last ``)``: it may hold spaces and brackets,
+    and bytes that are not UTF-8, which are replaced, never raised.
+    """
+    try:
+        record = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        return record.rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+
+
 def pid_alive(pid: int) -> bool:
     """Whether a process with this pid exists, asked without touching it.
 
     POSIX: signal 0; a pid that cannot be signalled but is there (another
     user's) counts as running, and only one the kernel reports gone is dead.
+    Linux: a zombie (state ``Z`` in ``/proc/<pid>/stat``), a process that has
+    exited and waits for its parent to reap it, is dead too: it runs nothing
+    and holds no port, and in a container whose first process reaps nothing an
+    orphan stays one until the container ends.
     Windows, where ``os.kill(pid, 0)`` would send a Ctrl-C event: the process
     is opened to read its exit code; a pid naming no process is dead, one that
     cannot be opened (another user's) counts as running, and so does one that
@@ -419,7 +437,10 @@ def pid_alive(pid: int) -> bool:
         return False
     except OSError:
         return True
-    return True
+    if sys.platform != "linux":
+        return True
+    fields = _linux_stat_fields(pid)
+    return fields is None or fields[:1] != ["Z"]
 
 
 def process_start_time(pid: int) -> str | None:
@@ -456,12 +477,10 @@ def process_start_time(pid: int) -> str | None:
             return str(calendar.timegm(time.strptime(found, DARWIN_LSTART)))
         except ValueError:
             return None
-    try:
-        record = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        start = record.rsplit(")", 1)[1].split()[19]
-    except (OSError, IndexError):
+    fields = _linux_stat_fields(pid)
+    if fields is None or len(fields) < 20:
         return None
-    return start if start.isdigit() else None
+    return fields[19] if fields[19].isdigit() else None
 
 
 @functools.cache
